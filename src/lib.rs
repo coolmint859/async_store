@@ -31,7 +31,7 @@ mod tests {
         let key = "asset_1".to_string();
 
         let task = Task::io_bound(
-            HoldPolicy::Indefinite,
+            TaskConfig::default(),
             async { Ok("Hello, Async-Store!".to_string()) }
         );
 
@@ -58,7 +58,7 @@ mod tests {
         let key = 42;
 
         let task = Task::cpu_bound(
-            HoldPolicy::Indefinite,
+            TaskConfig::default(),
             async { Ok(123) }
         );
 
@@ -83,7 +83,7 @@ mod tests {
         let key = "bad_asset".to_string();
 
         let task = Task::io_bound(
-            HoldPolicy::Indefinite,
+            TaskConfig::default(),
             async { Err(TestError::LoadFailed) }
         );
 
@@ -107,7 +107,7 @@ mod tests {
         let key = "panic_asset".to_string();
 
         let task = Task::io_bound(
-            HoldPolicy::Indefinite,
+            TaskConfig::default(),
             async {
                 panic!("Intentional worker panic!");
             }
@@ -133,7 +133,7 @@ mod tests {
         let key = "retry_asset".to_string();
 
         let failing_task = Task::io_bound(
-            HoldPolicy::Indefinite,
+            TaskConfig::default(),
             async { Err(TestError::LoadFailed) }
         );
         handler.request(key.clone(), failing_task);
@@ -143,7 +143,7 @@ mod tests {
         assert!(handler.is_failed(&key));
 
         let succeeding_task = Task::io_bound(
-            HoldPolicy::Indefinite,
+            TaskConfig::default(),
             async { Ok(42) }
         );
         handler.request(key.clone(), succeeding_task);
@@ -162,7 +162,7 @@ mod tests {
         let mut handler: ResourceHandler<String, &str, TestError> = ResourceHandler::new();
         let key = "config".to_string();
 
-        handler.store(&key, "cached_data", ResourceConfig::default());
+        handler.store(&key, "cached_data", HoldPolicy::Indefinite);
 
         assert!(handler.is_ready(&key));
         assert_eq!(handler.get(&key), Some(&"cached_data"));
@@ -179,7 +179,7 @@ mod tests {
         // three retries should max out the attempts
         for _ in 0..3 {
             let next_attempt = Task::io_bound(
-                HoldPolicy::Indefinite,
+                TaskConfig::default(),
                 async { Err(TestError::LoadFailed) }
             );
     
@@ -192,10 +192,13 @@ mod tests {
             assert!(handler.is_failed(&key));
         }
 
+        let rsc_config = TaskConfig::new(HoldPolicy::Indefinite)
+            .with_failed_timeout(FailedTimeout::Immediate);
+
         let final_attempt = Task::io_bound(
-            HoldPolicy::Indefinite,
+            rsc_config,
             async { Err(TestError::LoadFailed) }
-        ).with_failed_tmt(FailedTimeout::Immediate);
+        );
 
         handler.request(key.clone(), final_attempt);
         assert!(handler.is_failed(&key)); // should remain in failed state

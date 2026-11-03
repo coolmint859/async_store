@@ -4,17 +4,6 @@ use crate::task::{HoldPolicy, TaskError};
 
 use tokio::task::JoinHandle;
 
-/// The duration pending `Task`s can run being marked as failed.
-#[derive(Debug, Clone, Copy)]
-pub enum ThreadTimeout {
-    /// The default thread timeout for the `ResourceHandler` will be used.
-    Default,
-    /// Tasks will be marked as failed if they do not complete within the specified duration. 
-    /// 
-    /// This overrides the `ResourceHandler`'s default thread timeout.
-    WithDuration(Duration),
-}
-
 /// The duration failed resources are kept in memory before being removed from a `ResourceHandler`.
 #[derive(Debug, Clone, Copy)]
 pub enum FailedTimeout {
@@ -30,58 +19,92 @@ pub enum FailedTimeout {
     Immediate,
 }
 
-/// Configuration for how a resource should be handled by a `ResourceHandler`.
-/// 
-/// The default configuration is `HoldPolicy::Indefinite` for the hold policy, and `None` for the thread timeout and failed timeout.
+/// The maximum retry limit for a resource's `Task`.
 #[derive(Debug, Clone, Copy)]
-pub struct ResourceConfig {
-    /// The hold policy of a resource (how long it should be kept in memory). Default is `HoldPolicy::Indefinite`.
-    pub hold_policy: HoldPolicy,
-    /// The time limit for how long this resource can be pending before being marked as failed. Default is `None`, which means the `ResourceHandler`'s default thread timeout will be used.
-    pub thread_timeout: ThreadTimeout,
-    /// The time limit for how long a failed resource should be kept in memory before being removed. Default is `None`, which means the `ResourceHandler`'s default failed timeout will be used.
-    pub failed_timeout: FailedTimeout,
+pub enum MaxRetries {
+    /// The default maximum retry limit for the `ResourceHandler` will be used.
+    Default,
+    /// Resources in the `Failed` state may be retried up to the specified number of times before being removed from the `ResourceHandler`.
+    WithCount(u32),
+    /// Resources in the `Failed` state may be retried indefinitely.
+    None
 }
 
-impl ResourceConfig {
-    /// Creates a `ResourceConfig` with the specified hold policy, and `None` values for thread_timeout and failed_timeout.
-    pub fn default_with_policy(policy: HoldPolicy) -> Self {
+/// Configuration for how a `Task` and resource should be handled by a `ResourceHandler`.
+/// 
+/// The default configuration is `HoldPolicy::Indefinite` for `hold_policy`, `Default` for `thread_timeout` and `failed_timeout`, and `None` for `max_retries`.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskConfig {
+    /// The hold policy of a resource (how long it should be kept in memory). Default is `HoldPolicy::Indefinite`.
+    pub hold_policy: HoldPolicy,
+    /// The time limit for how long a `Task` can be pending before marking the resource as failed.
+    ///
+    /// For *cpu-bound* tasks, this timeout may not immediately stop the thread, as the thread may be executing a blocking operation. 
+    /// In this case, the request count is used to prevent the thread from overwriting a newer resource in the handler.
+    /// 
+    /// If `None`, the `ResourceHandler`'s default thread timeout will be used. If `Some(Duration)`, the provided duration will be used instead.
+    pub thread_timeout: Option<Duration>,
+    /// The time limit for how long a failed resource should be kept in memory before being removed. 
+    /// 
+    /// If `Default`, the `ResourceHandler`'s default failed timeout will be used.
+    pub failed_timeout: FailedTimeout,
+    /// The maximum retry limit a `Task` may have. 
+    /// 
+    /// If `Default`, the `ResourceHandler`'s maximum retry limit will be used.
+    pub max_retries: MaxRetries,
+}
+
+impl TaskConfig {
+    /// Create a `TaskConfig` with the specified hold policy. The other fields will be set to their default values.
+    pub fn new(policy: HoldPolicy) -> Self {
         Self {
             hold_policy: policy,
-            thread_timeout: ThreadTimeout::Default,
-            failed_timeout: FailedTimeout::Default
+            thread_timeout: None,
+            failed_timeout: FailedTimeout::Default,
+            max_retries: MaxRetries::Default
         }
+    }
+
+    /// Set the thread timeout for a `Task` created with this `TaskConfig`.
+    pub fn with_thread_timeout(mut self, timeout: Duration) -> Self {
+        self.thread_timeout = Some(timeout);
+        self
+    }
+
+    /// Set the failed timeout for a `Task` created with this `TaskConfig`.
+    pub fn with_failed_timeout(mut self, timeout: FailedTimeout) -> Self {
+        self.failed_timeout = timeout;
+        self
+    }
+
+    /// Set the maximum retry count for a `Task` created with this `TaskConfig`.
+    pub fn with_max_retries(mut self, retries: MaxRetries) -> Self {
+        self.max_retries = retries;
+        self
     }
 }
 
-impl Default for ResourceConfig {
+impl Default for TaskConfig {
     fn default() -> Self {
-        Self::default_with_policy(HoldPolicy::Indefinite)
+        Self::new(HoldPolicy::Indefinite)
     }
 }
 
 /// A stored resource
 #[derive(Debug)]
-pub struct Resource<R, E> {
-    /// The currect state of a resource
+pub(crate) struct Resource<R, E> {
+    /// The current state of a resource
     pub(crate) state: ResourceState<R, E>,
     /// The number of times this resource has been requested (used for retry logic and generation tracking).
     pub(crate) request_count: u32,
     /// The time stamp for when the resource was requested.
     pub(crate) requested_at: Instant,
     /// Configuration for how this resource should be handled by a `ResourceHandler`.
-    pub(crate) config: ResourceConfig,
+    pub(crate) config: TaskConfig,
 }
 
 impl<R, E> Resource<R, E> {
-    /// Returns the time the resource was requested.
-    pub fn requested_at(&self) -> &Instant {
-        &self.requested_at
-    }
-
-    /// Returns a reference to the inner resource if in the `Ready` state.
-    /// 
-    /// Note: This marks the resource as accessed. If this is unintended behavior, call `peek()` 
+    /// Returns a reference to the raw resource `R` if in the `Ready` state. Marks the resource as accessed.
     pub fn get(&self) -> Option<&R> {
         match &self.state {
             ResourceState::Ready{rsc, accessed} => {
@@ -92,9 +115,7 @@ impl<R, E> Resource<R, E> {
         }
     }
 
-    /// Returns a reference to the inner resource if in the `Ready` state. 
-    /// 
-    /// Note: This does NOT mark the resource as accessed. If this is unintended behavior, call `get()`
+    /// Returns a reference to the raw resource `R` if in the `Ready` state. Does not mark the resource as accessed.
     pub fn peek(&self) -> Option<&R> {
         match &self.state {
             ResourceState::Ready{rsc, ..} => Some(&rsc),
@@ -102,7 +123,7 @@ impl<R, E> Resource<R, E> {
         }
     }
 
-    /// Returns the error type if the resource if in the `Failed` state.
+    /// Returns the error type `E` if the resource is in the `Failed` state.
     pub fn get_error(&self) -> Option<&TaskError<E>> {
         match &self.state {
             ResourceState::Failed{err, ..} => Some(&err),
@@ -190,8 +211,8 @@ impl<R, E> Resource<R, E> {
     /// Returns `true` if the resource's task is in the `Pending` state and has timed out, `false` otherwise.
     fn pending_timeout(&self, now: &Instant, thread_tmt: Duration) -> bool {
         let timeout = match self.config.thread_timeout {
-            ThreadTimeout::Default => thread_tmt,
-            ThreadTimeout::WithDuration(duration) => duration
+            Some(duration) => duration,
+            None => thread_tmt
         };
 
         now.saturating_duration_since(self.requested_at) > timeout
@@ -216,15 +237,15 @@ impl<R, E> Resource<R, E> {
 
 /// Represents the state of a resource requested by the user of a handler instance.
 #[derive(Debug)]
-pub enum ResourceState<R, E> {
-    /// The pending state of a resource
+pub(crate) enum ResourceState<R, E> {
+    /// Resource is pending. Contains the `JoinHandle<()>` of the resource's worker thread.
     Pending(JoinHandle<()>),
-    /// The ready state of a resource `R`
+    /// Resource is ready. Contains the raw resource `R` and the last time it was accessed.
     Ready {
         rsc: R,
         accessed: Cell<Instant>
     },
-    /// The failed state of a resource with error `E`
+    /// Resource has failed. Contains the error `TaskError<E>` and the time it was marked as failed.
     Failed {
         err: TaskError<E>,
         failed_at: Instant
@@ -236,4 +257,23 @@ impl<R, E> ResourceState<R, E> {
     pub(crate) fn take(self) -> Option<R> {
         if let ResourceState::Ready{rsc, ..} = self { Some(rsc) } else { None }
     }
+
+    /// Get this state as the publicly exposed `ResourceStatus` enum.
+    pub(crate) fn as_status(&self) -> ResourceStatus {
+        match self {
+            ResourceState::Pending(_) => ResourceStatus::Pending,
+            ResourceState::Ready{..} => ResourceStatus::Ready,
+            ResourceState::Failed{..} => ResourceStatus::Failed
+        }
+    }
+}
+
+/// The current state of a resource.
+pub enum ResourceStatus {
+    /// The resource is not yet ready and its task is still running.
+    Pending,
+    /// The resource is ready and can be accessed.
+    Ready,
+    /// The resource's task has failed
+    Failed
 }

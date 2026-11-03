@@ -1,34 +1,34 @@
 use std::{cell::Cell, collections::HashMap, fmt::{Debug, Display}, hash::Hash, sync::mpsc, time::{Duration, Instant}};
 
-use crate::{FailedTimeout, ResourceConfig, resource::{Resource, ResourceState}, task::{Task, TaskError}};
+use crate::{FailedTimeout, HoldPolicy, MaxRetries, TaskConfig, ResourceStatus, resource::{Resource, ResourceState}, task::{Task, TaskError}};
 
 /// Stores and manages resource lifecycles by running `Task`s.
 /// 
 /// This struct is not thread-safe, and should only be used on the main thread or isolated contexts. It is imperative to call `sync()` every frame or update tick to ensure resources are updated in the `ResourceHandler`. 
 /// 
 /// Resources are stored in a `HashMap` and can be queried by key. Resources can be in one of three states:
-/// - **Pending** - the `Task` is actively running on a worker thread. These can timeout if they take too long. The default timeout is 5 seconds. To configure this behavior, call `set_thread_tmt()` or `with_thread_tmt()`. You can also set a timeout for a specific `Task` by calling `with_thread_tmt()` on the `Task` itself, which overrides the `ResourceHandler`'s thread timeout for that specific task.
+/// - **Pending** - the `Task` is actively running on a worker thread. These can timeout if they take too long. The default timeout is 5 seconds. To configure this behavior, call `set_thread_tmt()` or `with_thread_tmt()`. You can also configure a timeout for a specific `Task` through the `TaskConfig`, which overrides the `ResourceHandler`'s thread timeout.
 /// - **Ready** - the `Task` completed successfully and the resource is ready to use. Call `get()` or `peek()` to retrieve a reference to the completed resource. Resources will be removed automatically if they are not accessed based on their `HoldPolicy`. If the policy is set to `HoldPolicy::Indefinite`, this rule does not apply.
-/// - **Failed** - the `Task` failed to complete, panicked, or timed out. Failed resources may be removed after some time. The default timeout is 3 seconds. To configure this behavior, call `set_failed_tmt()` or `with_failed_tmt()`. If the timeout is set to `None`, failed resources persist indefinitely unless manually removed.  You can also set a timeout for a specific `Task` by calling `with_failed_tmt()` on the `Task` itself, which overrides the `ResourceHandler`'s failed timeout for that specific task.
+/// - **Failed** - the `Task` failed to complete, panicked, or timed out. Failed resources may be removed after some time. The default timeout is 3 seconds. To configure this behavior, call `set_failed_tmt()` or `with_failed_tmt()`. If the timeout is set to `None`, failed resources persist indefinitely unless manually removed.  You can also set a timeout for a specific `Task` through the `TaskConfig`, which overrides the `ResourceHandler`'s failed timeout.
 /// 
 /// Resources can be requested by calling `get_or_request()` or `request()`. If a resource is already in the `Pending` or `Ready` state, these methods do nothing. 
-/// If a resource is in the `Failed` state and the retry count is within the limit, these methods will run the provided `Task` again to attempt to create the resource, increment the retry count, and reset the state to `Pending`. 
-/// The resource's retry count also doubles as a method to prevent older requests under the same key from overwriting new ones.
+/// If a resource is in the `Failed` state and the request count is within the retry limit, these methods will run the provided `Task` again to attempt to create the resource, increment the retry limit, and reset the state to `Pending`. 
 /// 
-/// You can set the max retry count for a resource by calling `set_max_retries()` or `with_max_retries()`. If the resource fails to be created after the max retry count is reached, it will be removed from the handler. The default max retry count is 3. If the max retry count is set to `None`, the resource will be retried indefinitely.
-/// You can also set the max retry count for a specific `Task` by calling `with_max_retries()` on the `Task` itself, which overrides the `ResourceHandler`'s max retry count for that specific task.
+/// You can set the maximum retry limit for a resource by calling `set_max_retries()` or `with_max_retries()`. If the resource fails to be created after the max retry limit is reached, it will be removed from the handler. The default max retry count is 3. If the max retry count is set to `None`, the resource will be retried indefinitely.
+/// You can also set the maximum retry limit for a specific `Task` by through the `TaskConfig`, which overrides the `ResourceHandler`'s maximum retry limit.
 /// 
-/// You can also store a resource directly by calling `store()`, which will overwrite any existing resource with the same key (This is similar to how `HashMap::insert()` works).
+/// You can store a resource directly by calling `store()`, which will overwrite any existing resource with the same key (This is similar to how `HashMap::insert()` works).
 /// 
 /// For *cpu-bound* tasks, thread timeouts may not immediately stop the thread, as the thread may be executing a blocking operation. 
-/// In this case, the request count acts as a generation counter to prevent the thread from overwriting a newer resource in the handler.
-/// This also applies for thread timeouts set on the `Task` itself, which overrides a `ResourceHandler`'s thread timeout for that specific task.
+/// In this case, the request count acts as a generation counter to prevent the task result from overwriting a newer resource in the handler.
 /// 
 /// Resources can be accessed by calling `get()` or `peek()` after the resources are synced with the main thread if they are available. Calling `get()` marks the resource as accessed, resetting its hold time. Calling `peek()` does not mark the resource as accessed.
+/// This means that if the resource has a duration set for it's `HoldPolicy`, `peek()` will only provide access to the resource within the window the duration defines, after which the resource will be removed. `get()` on the other hand will always provide the resource unless it's hold time expires naturally at the next call to `sync()`.
+/// 
 /// If you want to run a closure on a resource if it is ready, call `apply_if_ready()` or `peek_if_ready()`. 
 /// If you want to run a closure on all resources that are ready, call `apply_for_each_ready()` or `peek_for_each_ready()`.
 /// 
-/// You can also query the state of a resource by calling `get_state_of()`, or get the error of a resource if it is in the `Failed` state by calling `get_err_of()`.
+/// You can also query the state of a resource by calling `get_status_of()`, or get the error of a resource if it is in the `Failed` state by calling `get_err_of()`.
 /// If you only need to know if a resource is in a specific state, call `is_ready()`, `is_pending()`, or `is_failed()`.
 /// 
 /// This struct also implements common HashMap-like methods such as `remove()`, `clear()`, `contains()`, and `len()`. It's worth noting that `remove()` will only return the resource if it exists and is in the `Ready` state.
@@ -39,9 +39,9 @@ pub struct ResourceHandler<K, R, E> {
     tx: mpsc::Sender<(K, u32, ResourceState<R, E>)>,
     rx: mpsc::Receiver<(K, u32, ResourceState<R, E>)>,
 
-    thread_timeout: Duration,           // time before a worker thread is considered 'dead' by the main thread
-    failed_timeout: FailedTimeout,   // time before a failed resource is removed from the map
-    max_retries: Option<u32>,           // max number of times a resource can be retried before being removed from the map
+    thread_timeout: Duration,       // time before a worker thread is considered 'dead' by the main thread
+    failed_timeout: FailedTimeout,  // time before a failed resource is removed from the map
+    max_retries: Option<u32>,       // max number of times a resource can be retried before being removed from the map
 }
 
 impl<K, R, E> ResourceHandler<K, R, E> 
@@ -64,9 +64,8 @@ where
 
     /// Set the resource timeout for worker threads. The default is 5 seconds.
     /// 
-    /// For cpu-bound tasks, this timeout may not immediately stop the thread, as the thread may be executing a blocking operation. 
-    /// In this case, the request count is used to prevent the thread from overwriting a newer resource in the handler (Similar to generation counters).
-    /// This also applies for thread timeouts set on the `Task` itself, which overrides this timeout for that specific task.
+    /// For *cpu-bound* tasks, this timeout may not immediately stop the thread, as the thread may be executing a blocking operation. 
+    /// In this case, the request count is used to prevent the thread from overwriting a newer resource in the handler.
     pub fn with_thread_tmt(mut self, timeout: Duration) -> Self {
         self.set_thread_tmt(timeout);
         self
@@ -74,31 +73,34 @@ where
 
     /// Set the resource timeout for worker threads.
     ///
-    /// For cpu-bound tasks, this timeout may not immediately stop the thread, as the thread may be executing a blocking operation. 
-    /// In this case, the request count is used to prevent the thread from overwriting a newer resource in the handler (Similar to generation counters).
-    /// This also applies for thread timeouts set on the `Task` itself, which overrides this timeout for that specific task.
+    /// For *cpu-bound* tasks, this timeout may not immediately stop the thread, as the thread may be executing a blocking operation. 
+    /// In this case, the request count is used to prevent the thread from overwriting a newer resource in the handler.
     pub fn set_thread_tmt(&mut self, timeout: Duration) {
         self.thread_timeout = timeout;
     }
 
-    /// Set the timeout for failed resources.
+    /// Set the timeout for failed resources. 
+    /// 
+    /// If both a `Task`'s and this `ResourceHandler`'s timeout is set to `Default`, the resource will persist indefinitely unless manually removed. This is because the duration becomes impossible to determine since no duration was specified.
     pub fn with_failed_tmt(mut self, timeout: FailedTimeout) -> Self {
         self.set_failed_tmt(timeout);
         self
     }
 
     /// Set the timeout for failed resources.
+    /// 
+    /// If both a `Task`'s and this `ResourceHandler`'s timeout is set to `Default`, the resource will persist indefinitely unless manually removed. This is because the duration becomes impossible to determine since no duration was specified.
     pub fn set_failed_tmt(&mut self, timeout: FailedTimeout) {
         self.failed_timeout = timeout;
     }
 
-    /// Set the max retry attempts for `Failed` resources.
+    /// Set the max retry attempts for `Failed` resources. Resources will remain in the `Failed` state once this limit is reached.
     pub fn with_max_retries(mut self, max_retries: Option<u32>) -> Self {
         self.set_max_retries(max_retries);
         self
     }
 
-    /// Set the max retry attempts for `Failed` resources.
+    /// Set the max retry attempts for `Failed` resources. Resources will remain in the `Failed` state once this limit is reached.
     pub fn set_max_retries(&mut self, max_retries: Option<u32>) {
         self.max_retries = max_retries;
     }
@@ -133,7 +135,7 @@ where
     where 
         F: Future<Output = Result<R, E>> + Send + 'static
     {
-        let request_count = match self.eval_retries(&key, task.max_retries) {
+        let request_count = match self.eval_retries(&key, task.rsc_config.max_retries) {
             Some(count) => count,
             None => {
                 // Propagate the resource config to last known request.
@@ -164,9 +166,15 @@ where
 
     /// Evaluates whether a resource has exceeded the max retry count, and returns the next request count if it has not. 
     /// If the resource has exceeded its max retry count, `None` is returned. If the resource does not exist, `Some(1)` is returned.
-    fn eval_retries(&self, key: &K, task_retry: Option<u32>) -> Option<u32> {
+    fn eval_retries(&self, key: &K, task_max_retries: MaxRetries) -> Option<u32> {
         if let Some(rsc) = self.resource_map.get(key) {
-            if let Some(max_retries) = task_retry.or(self.max_retries) {
+            let max_retries = match task_max_retries {
+                MaxRetries::Default => self.max_retries,
+                MaxRetries::WithCount(count) => Some(count),
+                MaxRetries::None => None
+            };
+
+            if let Some(max_retries) = max_retries {
                 if rsc.request_count >= max_retries {
                     return None;
                 }
@@ -178,14 +186,23 @@ where
         Some(1)
     }
 
+    /// Resets the retry count of a resource to 1. This is useful if you want to allow a resource to be retried again after it has failed but the max retry limit was reached.
+    /// 
+    /// Note that if you find yourself needing to call this method often, you may want to consider increasing the max retry limit for the task, or removing the limit altogether by setting it to `None`.
+    pub fn reset_retries(&mut self, key: &K) {
+        if let Some(rsc) = self.resource_map.get_mut(key) {
+            rsc.request_count = 1;
+        }
+    }
+
     /// Store an already created resource.
     /// 
     /// If a resource mapped to the provided `key` already exists, this method overwrites that resource with the new one.
     /// 
     /// * `key` - A key of type `K` used query the `ResourceHandler`.
     /// * `resource` - An instance of the expected resource `R` this `ResourceHandler` stores
-    /// * `config` - Configuration for how the resource should be handled by the `ResourceHandler`
-    pub fn store(&mut self, key: &K, resource: R, config: ResourceConfig) {
+    /// * `hold_policy` - The hold policy for the resource.
+    pub fn store(&mut self, key: &K, resource: R, hold_policy: HoldPolicy) {
         let resource = Resource {
             state: ResourceState::Ready { 
                 rsc: resource,
@@ -193,25 +210,25 @@ where
             },
             request_count: 1,
             requested_at: Instant::now(),
-            config
+            config: TaskConfig::new(hold_policy)
         };
 
         self.resource_map.insert(key.clone(), resource);
     }
 
-    /// Remove a resource from the internal map (in any state). Returns the resource if in the `Ready` state, else `None`.
+    /// Removes a resource from this `ResourceHandler` (in any state). Returns the resource if in the `Ready` state, else `None`.
     pub fn remove(&mut self, key: &K) -> Option<R> {
         self.resource_map
             .remove(key)
             .and_then(|rsc| rsc.take())
     }
 
-    /// Removes a resource from the internal map if it's in the `Ready` state, and returns it.
+    /// Removes a resource from this `ResourceHandler` if it's in the `Ready` state, and returns it.
     pub fn remove_ready(&mut self, key: &K) -> Option<R> {
         if self.is_ready(key) { self.remove(key) } else { None }
     }
 
-    /// Removes a resource from the internal map if it's in the `Failed` state.
+    /// Removes a resource from this `ResourceHandler` if it's in the `Failed` state.
     pub fn remove_failed(&mut self, key: &K) {
         if self.is_failed(key) { self.remove(key); }
     }
@@ -273,7 +290,7 @@ where
 
     /// Returns the `Instant` the resource was requested if it exists, else `None`.
     pub fn requested_at(&self, key: &K) -> Option<&Instant> {
-        self.resource_map.get(key).map(|rsc| rsc.requested_at())
+        self.resource_map.get(key).map(|rsc| &rsc.requested_at)
     }
 
     /// Runs a closure `f` on a resource if exists and is in the `Ready` state. 
@@ -318,9 +335,9 @@ where
         return self.resource_map.get(key)?.get_error();
     }
 
-    /// Returns the `ResourceState` of a resource if exists, else `None`
-    pub fn get_state_of(&self, key: &K) -> Option<&ResourceState<R, E>> {
-        self.resource_map.get(key).map(|rsc| &rsc.state)
+    /// Returns the `ResourceStatus` of a resource if exists, else `None`
+    pub fn get_status_of(&self, key: &K) -> Option<ResourceStatus> {
+        self.resource_map.get(key).map(|rsc| rsc.state.as_status())
     }
 
     /// Returns a reference to a resource if in the `Ready` state, else `None`. 
@@ -385,19 +402,37 @@ where
         })
     }
 
-    /// Get an iterator of all resource keys and states in the form of a tuple.
-    pub fn get_rsc_states(&self) -> impl Iterator<Item = (&K, &ResourceState<R, E>)> {
-        self.resource_map.iter().map(|(key, resource)| {
-            (key, &resource.state)
+    /// Get an iterator of all resources in the `Ready` state. 
+    /// 
+    /// Note: This mark the resources as accessed. If this is unintended behavior, call `peek_ready_all()`.
+    pub fn get_ready_all(&self) -> impl Iterator<Item = (&K, &R)> {
+        self.resource_map.iter().filter_map(|(key, rsc)| {
+            if let Some(r) = rsc.get() { Some((key, r)) } else { None }
         })
     }
 
-    /// Returns the number of resources in the internal map, regardless of state.
+    /// Get an iterator of all resources in the `Ready` state. 
+    /// 
+    /// Note: This does NOT mark the resources as accessed. If this is unintended behavior, call `get_ready_all()`.
+    pub fn peek_ready_all(&self) -> impl Iterator<Item = (&K, &R)> {
+        self.resource_map.iter().filter_map(|(key, rsc)| {
+            if let Some(r) = rsc.peek() { Some((key, r)) } else { None }
+        })
+    }
+
+    /// Get an iterator of all resource keys and statuses in the form of a tuple.
+    pub fn status_of_all(&self) -> impl Iterator<Item = (&K, ResourceStatus)> {
+        self.resource_map.iter().map(|(key, resource)| {
+            (key, resource.state.as_status())
+        })
+    }
+
+    /// Returns the number of resources stored in this `ResourceHandler`, regardless of state.
     pub fn len(&self) -> usize {
         self.resource_map.len()
     }
 
-    /// Returns `true` if the internal map is empty, `false` otherwise.
+    /// Returns `true` if this `ResourceHandler` is empty, `false` otherwise.
     pub fn is_empty(&self) -> bool {
         self.resource_map.is_empty()
     }

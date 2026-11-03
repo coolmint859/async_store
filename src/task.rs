@@ -4,14 +4,14 @@ use std::{cell::Cell, fmt::{Debug, Display}, marker::PhantomData, sync::mpsc::Se
 use futures_util::FutureExt;
 use tokio::{runtime::Handle, task::JoinHandle};
 
-use crate::{FailedTimeout, ResourceConfig, ThreadTimeout, resource::ResourceState};
+use crate::{TaskConfig, resource::ResourceState};
 
 /// Describes the TTL policy for resources stored in a `ResourceHandler`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HoldPolicy {
-    /// Resource persists for the duration of program unless manually removed
+    /// Resource persists in a `ResourceHandler` unless manually removed
     Indefinite,
-    /// Resource is kept alive for the provided duration since last accessed.
+    /// Resource is kept available for the provided duration since last accessed.
     WithDuration(Duration),
 }
 
@@ -22,7 +22,7 @@ pub enum TaskType {
     IoBound
 }
 
-/// A error that occurred while running a task
+/// An error that occurred while running a task
 #[derive(Debug)]
 pub enum TaskError<E> {
     /// Worker thread timed out before task completed
@@ -44,14 +44,14 @@ impl<E: Display> Display for TaskError<E> {
     }
 }
 
-/// An operation performed by a `tokio` thread on a future `F` which returns `Result<R, E>`, where `R` is stored in a
-/// `ResourceHandler` of the matching type. 
+/// Constructs a resource that will be stored in a `ResourceHandler` after being run on a `tokio` thread. 
+/// 
+/// The resource is created from the result of a `Future` which returns a `Result<R, E>`, where `R` is the resource type and `E` is the error type.
 #[derive(Debug)]
 pub struct Task<F, R, E> {
     pub fut: F,
     pub ty: TaskType,
-    pub rsc_config: ResourceConfig,
-    pub max_retries: Option<u32>,
+    pub rsc_config: TaskConfig,
     _rsc: PhantomData<(R, E)>,
 }
 
@@ -61,55 +61,35 @@ where
     R: Send + Debug + 'static,
     E: Send + Debug + Display + 'static
 {
-    /// Create a io-bound task (non-blocking). These run on `tokio`'s core thread pool.
+    /// Create a io-bound `Task` (i.e non-blocking). These run on `tokio`'s core thread pool.
     /// 
-    /// * `policy` - A `HoldPolicy` determining the TTL of the stored resource.
+    /// * `rsc_config` - A `TaskConfig` determining the configuration for the stored resource.
     /// * `fut` A `Future` which resolves with a `Result<R, E>`
-    pub fn io_bound(policy: HoldPolicy, fut: F) -> Self {
+    pub fn io_bound(rsc_config: TaskConfig, fut: F) -> Self {
         Self {
             fut,
             ty: TaskType::IoBound,
-            max_retries: None,
-            rsc_config: ResourceConfig::default_with_policy(policy),
+            rsc_config,
             _rsc: PhantomData,
         }
     }
 
-    /// Create a cpu-bound task (blocking). These run on `tokio`'s blocking thread pool.
+    /// Create a cpu-bound `Task` (i.e. blocking). These run on `tokio`'s blocking thread pool.
     ///
-    /// * `policy` - A `HoldPolicy` determining the TTL of the stored resource.
+    /// * `rsc_config` - A `TaskConfig` determining the configuration for the stored resource.
     /// * `fut` A `Future` which resolves with a `Result<R, E>`
-    pub fn cpu_bound(policy: HoldPolicy, fut: F) -> Self {
+    pub fn cpu_bound(rsc_config: TaskConfig, fut: F) -> Self {
         Self {
             fut,
             ty: TaskType::CpuBound,
-            rsc_config: ResourceConfig::default_with_policy(policy),
-            max_retries: None,
+            rsc_config,
             _rsc: PhantomData,
         }
     }
 
-    /// Sets the timeout for how long this task can be pending before being marked as failed.
-    pub fn with_thread_tmt(mut self, timeout: ThreadTimeout) -> Self {
-        self.rsc_config.thread_timeout = timeout;
-        self
-    }
-
-    /// Sets the max retry count for this task.
-    pub fn with_max_retries(mut self, max_retries: Option<u32>) -> Self {
-        self.max_retries = max_retries;
-        self
-    }
-
-    /// Sets the timeout for how long a failed resource should be kept in memory before being removed.
-    pub fn with_failed_tmt(mut self, timeout: FailedTimeout) -> Self {
-        self.rsc_config.failed_timeout = timeout;
-        self
-    }
-
-    /// Runs this task on a tokio thread and sends the result through `tx`. Consumes `self`
+    /// Runs this `Task` on a `tokio` thread and sends the result through `tx`. Consumes `self`
     /// 
-    /// Returns the handle to the tokio thread used to run the task.
+    /// Returns the handle to the `tokio` thread used to run the `Task`.
     pub(crate) fn run<K: Send + 'static>(
         self, 
         key: K,
