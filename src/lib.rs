@@ -209,4 +209,53 @@ mod tests {
         // resource should no longer be in handler
         assert!(!handler.contains(&key));
     }
+
+    #[tokio::test]
+    async fn test_sync_results() {
+        let mut handler = ResourceHandler::<String, u32, TestError>::new();
+        let key = String::from("unique_key");
+
+        let failing_task = Task::io_bound(
+            TaskConfig::default(),
+            async { Err(TestError::LoadFailed) }
+        );
+        handler.request(key.clone(), failing_task);
+
+        sleep(Duration::from_millis(30)).await;
+        let results = handler.sync();
+        results.get(0)
+            .map(|sr| {
+                match sr {
+                    SyncResult::Failed(k, err) => {
+                        assert!(&key == k);
+                        assert!(*err == TaskError::TaskInternal(TestError::LoadFailed));
+                    },
+                    SyncResult::Ready(_) => panic!("Expected `Failed` SyncResult varaint")
+                }
+            })
+            .expect("Expected index 0 to have a sync result");
+
+        let succeeding_task = Task::io_bound(
+            TaskConfig::default(),
+            async { Ok(42) }
+        );
+        handler.request(key.clone(), succeeding_task);
+
+        sleep(Duration::from_millis(30)).await;
+        let results = handler.sync();
+        results.get(0)
+            .map(|sr| {
+                match sr {
+                    SyncResult::Ready(k) => {
+                        assert!(&key == k);
+                    },
+                    SyncResult::Failed(..) => panic!("Expected `Ready` SyncResult varaint")
+                }
+            })
+            .expect("Expected index 0 to have a sync result");
+
+        sleep(Duration::from_millis(30)).await;
+        let results = handler.sync();
+        assert!(results.len() == 0);
+    }
 }

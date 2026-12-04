@@ -1,11 +1,11 @@
-use std::{cell::Cell, time::{Duration, Instant}};
+use std::{cell::Cell, hash::Hash, time::{Duration, Instant}};
 
 use crate::task::{HoldPolicy, TaskError};
 
 use tokio::task::JoinHandle;
 
 /// The duration failed resources are kept in memory before being removed from a `ResourceHandler`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum FailedTimeout {
     /// The default failed timeout for the `ResourceHandler` will be used.
     Default,
@@ -20,7 +20,7 @@ pub enum FailedTimeout {
 }
 
 /// The maximum retry limit for a resource's `Task`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum MaxRetries {
     /// The default maximum retry limit for the `ResourceHandler` will be used.
     Default,
@@ -33,7 +33,7 @@ pub enum MaxRetries {
 /// Configuration for how a `Task` and resource should be handled by a `ResourceHandler`.
 /// 
 /// The default configuration is `HoldPolicy::Indefinite` for `hold_policy`, `Default` for `thread_timeout` and `failed_timeout`, and `None` for `max_retries`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub struct TaskConfig {
     /// The hold policy of a resource (how long it should be kept in memory). Default is `HoldPolicy::Indefinite`.
     pub hold_policy: HoldPolicy,
@@ -103,7 +103,7 @@ pub(crate) struct Resource<R, E> {
     pub(crate) config: TaskConfig,
 }
 
-impl<R, E> Resource<R, E> {
+impl<R, E: Clone> Resource<R, E> {
     /// Returns a reference to the raw resource `R` if in the `Ready` state. Marks the resource as accessed.
     pub fn get(&self) -> Option<&R> {
         match &self.state {
@@ -235,6 +235,15 @@ impl<R, E> Resource<R, E> {
     }
 }
 
+/// Represents the state of a resource after a call to sync() on a `ResourceHandler`.
+/// 
+/// You can use this to determine what to do with a resource after the handler determines completion or failure.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub enum SyncResult<K, E> {
+    Ready(K),
+    Failed(K, TaskError<E>)
+}
+
 /// Represents the state of a resource requested by the user of a handler instance.
 #[derive(Debug)]
 pub(crate) enum ResourceState<R, E> {
@@ -252,7 +261,7 @@ pub(crate) enum ResourceState<R, E> {
     },
 }
 
-impl<R, E> ResourceState<R, E> {
+impl<R, E: Clone> ResourceState<R, E> {
     /// Takes ownership of `self` and returns `R` if in the `Ready` state, else `None`
     pub(crate) fn take(self) -> Option<R> {
         if let ResourceState::Ready{rsc, ..} = self { Some(rsc) } else { None }
@@ -266,9 +275,21 @@ impl<R, E> ResourceState<R, E> {
             ResourceState::Failed{..} => ResourceStatus::Failed
         }
     }
+
+    /// Returns this state as a `SyncResult` if in the `Ready` or `Failed` state, `None` otherwise.
+    pub fn as_sync_result<K: Clone>(&self, key: &K) -> Option<SyncResult<K, E>> {
+        match self {
+            ResourceState::Ready {..} => Some(SyncResult::Ready(key.clone())),
+            ResourceState::Failed { err, failed_at: _ } => {
+                Some(SyncResult::Failed(key.clone(), err.clone()))
+            },
+            ResourceState::Pending(_) => None
+        }
+    }
 }
 
 /// The current state of a resource.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum ResourceStatus {
     /// The resource is not yet ready and its task is still running.
     Pending,

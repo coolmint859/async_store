@@ -1,6 +1,6 @@
 use std::{cell::Cell, collections::HashMap, fmt::{Debug, Display}, hash::Hash, sync::mpsc, time::{Duration, Instant}};
 
-use crate::{FailedTimeout, HoldPolicy, MaxRetries, TaskConfig, ResourceStatus, resource::{Resource, ResourceState}, task::{Task, TaskError}};
+use crate::{FailedTimeout, HoldPolicy, MaxRetries, ResourceStatus, SyncResult, TaskConfig, resource::{Resource, ResourceState}, task::{Task, TaskError}};
 
 /// Stores and manages resource lifecycles by running `Task`s.
 /// 
@@ -48,7 +48,7 @@ impl<K, R, E> ResourceHandler<K, R, E>
 where
     K: Send + Debug + Hash + Eq + PartialEq + Clone + 'static,
     R: Send + Debug + 'static,
-    E: Send + Debug + Display + 'static
+    E: Send + Debug + Display + Clone + 'static
 {
     /// Create a new `ResourceHandler`.
     pub fn new() -> Self {
@@ -247,14 +247,23 @@ where
     }
  
     /// Synchronize the task worker threads with the main thread, making available any completed resources. 
+    /// 
+    /// Returns a vector of `SyncResults` contains the keys to resources that completed or failed.
     ///
     /// This method should be called regularly (i.e. every frame)
-    pub fn sync(&mut self) {
+    pub fn sync(&mut self) -> Vec<SyncResult<K, E>>{
+        let mut results = Vec::new();
         while let Ok((key, request_count, new_state)) = self.rx.try_recv() {            
             // only update the resource if it exists and has more requests (newer generation)
             if let Some(rsc) = self.resource_map.get_mut(&key) {
                 if rsc.request_count < request_count { continue; }
                 rsc.state = new_state;
+
+                // All states sent through the channel *should* be either `Ready` or `Failed`,
+                // but rust can't be sure since it also has the `Pending` varaint.
+                if let Some(sync_result) = rsc.state.as_sync_result(&key) {
+                    results.push(sync_result);
+                }
             }
         }
 
@@ -262,6 +271,8 @@ where
         self.resource_map.retain(|_, rsc| {
             rsc.eval_state(&now, self.thread_timeout, self.failed_timeout)
         });
+
+        results
     }
 
     /// Returns `true` if a resource with `key` is stored in the map and is in the `Ready` state, `false` otherwise.

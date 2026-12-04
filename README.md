@@ -33,7 +33,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-async-store = "0.5.0"
+async-store = "0.6.0"
 ```
 
 ### Simple Example Usage

@@ -16,14 +16,14 @@ pub enum HoldPolicy {
 }
 
 /// Specifies whether a `Task` is io-bound (Non-Blocking) or cpu-bound (Blocking)
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum TaskType {
     CpuBound,
     IoBound
 }
 
 /// An error that occurred while running a task
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum TaskError<E> {
     /// Worker thread timed out before task completed
     ThreadTimeout,
@@ -59,7 +59,7 @@ impl<F, R, E> Task<F, R, E>
 where
     F: Future<Output = Result<R, E>> + Send + 'static,
     R: Send + Debug + 'static,
-    E: Send + Debug + Display + 'static
+    E: Send + Debug + Display + Clone + 'static
 {
     /// Create a io-bound `Task` (i.e non-blocking). These run on `tokio`'s core thread pool.
     /// 
