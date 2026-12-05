@@ -33,7 +33,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-async-store = "0.6.0"
+async-store = "0.6.1"
 ```
 
 ### Simple Example Usage
@@ -140,13 +140,15 @@ In the case the retry limit is breached for a resource request, the resource wil
 
 Once available, resources can be retrieved by calling `get()` or `peek()`. The main difference is that `get()` will mark the resource as accessed, while `peek()` does not. Accessing a resource resets it's hold time. This means that if the resource has a duration set for it's `HoldPolicy`, `peek()` will only provide access to the resource within the window the duration defines, after which the resource will be removed. `get()` on the other hand will always provide the resource unless it's hold time expires naturally at the next call to `sync()`.
 
-There are also several helper methods for running simple closures on resources or for bulk actions, such as `apply_if_ready()` or `peek_for_each_ready()`. For a list of all methods you can call, see the [docs](https://docs.rs/async-store/latest/async_store).
+You can also call `get_with_result()` or `peek_with_result()` if you want more fine grained control over how to handle unavailable resources.
+
+There are several helper methods for running simple closures on resources or for bulk actions, such as `apply_if_ready()` or `peek_for_each_ready()`. For a list of all methods you can call, see the [docs](https://docs.rs/async-store/latest/async_store).
 
 ### Thread Synchronization
 
-`ResourceHandler`s avoid locks through the use of a MPSC channel. All worker threads are *producers* in this sense, where the `ResourceHandler` is the *consumer*. 
+`ResourceHandler`s avoid locks through the use of a MPSC channel. Because of this, **`sync()` should be called regularly** on the `ResourceHandler`, typically once per frame or update tick. This method drains the mpsc channel, processes completed tasks, and updates the internal resource map. Forgetting to call this method **may result in resources being stuck in the pending state**, remaining in the MPSC channel and never finding it's way to the owning context.
 
-Because of this, **`sync()` should be called regularly** on the `ResourceHandler`, typically once per frame or update tick. This method drains the mpsc channel, processes completed tasks, and updates the internal resource map. Forgetting to call this method **may result in resources being stuck in the pending state**, remaining in the MPSC channel and never finding it's way to the owning context.
+`sync()` also returns a vector of `SyncResult`s, an enum of two variants: `Ready`, and `Failed`. Both variants contain the key to the resource that the state corresponds to. You can use this to do extra work on requested resources after it reaches the main thread.
 
 ## Feedback
 

@@ -1,6 +1,6 @@
 use std::{cell::Cell, collections::HashMap, fmt::{Debug, Display}, hash::Hash, sync::mpsc, time::{Duration, Instant}};
 
-use crate::{FailedTimeout, HoldPolicy, MaxRetries, ResourceStatus, SyncResult, TaskConfig, resource::{Resource, ResourceState}, task::{Task, TaskError}};
+use crate::{FailedTimeout, HoldPolicy, MaxRetries, ResourceError, ResourceStatus, SyncResult, TaskConfig, resource::{Resource, ResourceState}, task::{Task, TaskError}};
 
 /// Stores and manages resource lifecycles by running `Task`s.
 /// 
@@ -248,9 +248,9 @@ where
  
     /// Synchronize the task worker threads with the main thread, making available any completed resources. 
     /// 
-    /// Returns a vector of `SyncResults` contains the keys to resources that completed or failed.
-    ///
     /// This method should be called regularly (i.e. every frame)
+    ///
+    /// Returns a vector of `SyncResult`s containing the keys to resources that completed or failed.
     pub fn sync(&mut self) -> Vec<SyncResult<K, E>>{
         let mut results = Vec::new();
         while let Ok((key, request_count, new_state)) = self.rx.try_recv() {            
@@ -351,24 +351,38 @@ where
         self.resource_map.get(key).map(|rsc| rsc.state.as_status())
     }
 
+    /// Returns a reference to a resource if in the `Ready` state, else a `ResourceError`. 
+    /// 
+    /// Note: This marks the resource as accessed. If this is unintended behavior, call `peek_with_result()`. 
+    pub fn get_with_result(&self, key: &K) -> Result<&R, ResourceError> {
+        match self.resource_map.get(key) {
+            Some(rsc) => rsc.get_with_result(),
+            None => Err(ResourceError::Missing)
+        }
+    }
+
     /// Returns a reference to a resource if in the `Ready` state, else `None`. 
     /// 
     /// Note: This marks the resource as accessed. If this is unintended behavior, call `peek()`  
     pub fn get(&self, key: &K) -> Option<&R> {
-        if let Some(rsc) = self.resource_map.get(key) {
-            return rsc.get();
+        self.get_with_result(key).ok()
+    }
+
+    /// Returns a reference to a resource if in the `Ready` state, else a `ResourceError`. 
+    /// 
+    /// Note: This does NOT mark the resource as accessed. If this is unintended behavior, call `get_with_result()`.
+    pub fn peek_with_result(&self, key: &K) -> Result<&R, ResourceError> {
+        match self.resource_map.get(key) {
+            Some(rsc) => rsc.peek_with_result(),
+            None => Err(ResourceError::Missing)
         }
-        None
     }
 
     /// Returns a reference to a resource if in the `Ready` state, else `None`. 
     /// 
     /// Note: This does NOT mark the resource as accessed. If this is unintended behavior, call `get()` 
     pub fn peek(&self, key: &K) -> Option<&R> {
-        if let Some(rsc) = self.resource_map.get(key) {
-            return rsc.peek();
-        }
-        None
+        self.peek_with_result(key).ok()
     }
 
     /// Mark a `Ready` resource as accessed.
@@ -415,7 +429,7 @@ where
 
     /// Get an iterator of all resources in the `Ready` state. 
     /// 
-    /// Note: This mark the resources as accessed. If this is unintended behavior, call `peek_ready_all()`.
+    /// Note: This marks the resources as accessed. If this is unintended behavior, call `peek_ready_all()`.
     pub fn get_ready_all(&self) -> impl Iterator<Item = (&K, &R)> {
         self.resource_map.iter().filter_map(|(key, rsc)| {
             if let Some(r) = rsc.get() { Some((key, r)) } else { None }

@@ -104,6 +104,31 @@ pub(crate) struct Resource<R, E> {
 }
 
 impl<R, E: Clone> Resource<R, E> {
+    /// Returns a reference to the raw resource `R` if in the `Ready` state, else a `ResourceError`.
+    /// 
+    /// This marks the resource as accessed.
+    pub fn get_with_result(&self) -> Result<&R, ResourceError> {
+        match &self.state {
+            ResourceState::Ready { rsc, accessed } => {
+                accessed.set(Instant::now());
+                Ok(&rsc)
+            },
+            ResourceState::Pending(..) => Err(ResourceError::Pending),
+            ResourceState::Failed {..} => Err(ResourceError::Failed),
+        }
+    }
+
+    /// Returns a reference to the raw resource `R` if in the `Ready` state, else a `ResourceError`.
+    /// 
+    /// Does not mark the resource as accessed.
+    pub fn peek_with_result(&self) -> Result<&R, ResourceError> {
+        match &self.state {
+            ResourceState::Ready { rsc, .. } => Ok(&rsc),
+            ResourceState::Pending(..) => Err(ResourceError::Pending),
+            ResourceState::Failed {..} => Err(ResourceError::Failed),
+        }
+    }
+
     /// Returns a reference to the raw resource `R` if in the `Ready` state. Marks the resource as accessed.
     pub fn get(&self) -> Option<&R> {
         match &self.state {
@@ -297,4 +322,15 @@ pub enum ResourceStatus {
     Ready,
     /// The resource's task has failed
     Failed
+}
+
+/// Represents errors when querying for a resource stored in a `ResourceHandler`.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum ResourceError {
+    /// Resource is pending completion.
+    Pending,
+    /// Resource failed to complete.
+    Failed,
+    /// Resource does not exist.
+    Missing
 }
